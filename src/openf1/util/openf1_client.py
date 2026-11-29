@@ -98,6 +98,12 @@ def get(endpoint, params=None):
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
+    # Instances that require an API key (OPENF1_API_KEY in the query API) also need it here,
+    # since the scrapers query the instance itself through OPENF1_BASE_URL
+    api_key = os.environ.get("OPENF1_API_KEY", "").split(",")[0].strip()
+    if api_key:
+        headers["X-API-Key"] = api_key
+
     response = requests.get(full_url, headers=headers, params=params)
     response.raise_for_status()
     return response.json()
