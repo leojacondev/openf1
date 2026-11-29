@@ -93,10 +93,13 @@ class PitCollection(Collection):
             in_pit = bool(data["InPit"])
             was = self._in_pit.get(driver_number)
             self._in_pit[driver_number] = in_pit
-            # Only the transition out -> in. The first state seen (snapshot) is not a stop: cars
-            # that retired in the garage would show up as stopping.
+            # Only in races (sprints included, SessionInfo type "Race"): in practice and
+            # qualifying most pit entries are returns to the garage, which F1 never closes with
+            # a duration. Only the transition out -> in. The first state seen (snapshot) is not
+            # a stop: cars that retired in the garage would show up as stopping.
             if (
-                was is not False
+                not self.is_session_a_race
+                or was is not False
                 or not in_pit
                 or data.get("Retired")
                 or data.get("Stopped")
@@ -252,6 +255,10 @@ class PitCollection(Collection):
                 try:
                     lap_number = int(data["Lap"])
                 except Exception:
+                    continue
+                # Outside races, an entry without a duration is a car leaving the garage
+                # (F1 sends Duration ""), not a pit stop: it would stay open forever
+                if lane_duration is None and not self.is_session_a_race:
                     continue
 
                 pit = Pit(
