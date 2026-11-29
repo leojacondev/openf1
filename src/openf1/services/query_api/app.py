@@ -1,10 +1,12 @@
+import hmac
+import os
 import re
 import traceback
 
 import aiohttp
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from loguru import logger
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -24,6 +26,39 @@ app = FastAPI()
 
 app.state.limiter = rate_limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# Optional authentication with the X-API-Key header. OPENF1_API_KEY holds the accepted keys, comma
+# separated so a key can be rotated without cutting clients off. Without it, the API stays open.
+# Registered before the CORS middleware so that it runs inside it: preflight requests (OPTIONS) pass
+# through, and 401 responses still carry the CORS headers.
+_API_KEYS = [
+    key.strip().encode()
+    for key in os.getenv("OPENF1_API_KEY", "").split(",")
+    if key.strip()
+]
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    if _API_KEYS and request.method != "OPTIONS":
+        sent = request.headers.get("x-api-key", "").encode()
+        if not any(hmac.compare_digest(sent, key) for key in _API_KEYS):
+            return JSONResponse(
+                {"detail": "Missing or invalid API key (X-API-Key header)"},
+                status_code=401,
+                headers={"WWW-Authenticate": "ApiKey"},
+            )
+    return await call_next(request)
+
+
+# Rate limit per IP, as a slowapi limit string. "off" disables it.
+_RATE_LIMIT = os.getenv("OPENF1_RATE_LIMIT", "30/10seconds").strip()
+_rate_limit = (
+    (lambda endpoint: endpoint)
+    if _RATE_LIMIT.lower() in ("", "off", "none", "0")
+    else rate_limiter.limit(_RATE_LIMIT)
+)
+
 
 # CORS middleware settings
 # There are pretty much no security risks here as the app read-only.
@@ -99,8 +134,16 @@ async def _process_request(request: Request, path: str) -> list[dict] | Response
     )
 
 
+def _loggable_headers(request: Request) -> dict:
+    """Request headers for the error log, without the API key"""
+    return {
+        name: "***" if name.lower() == "x-api-key" else value
+        for name, value in request.headers.items()
+    }
+
+
 @app.api_route("/{path:path}", methods=["GET", "POST"])
-@rate_limiter.limit("30/10seconds")  # 30 requests every 10 seconds per IP
+@_rate_limit  # OPENF1_RATE_LIMIT, 30 requests every 10 seconds per IP by default
 async def endpoint(request: Request, path: str):
     try:
         if path == "favicon.ico":
@@ -110,7 +153,7 @@ async def endpoint(request: Request, path: str):
         stack_trace = traceback.format_exc()
         error_msg = f"<h1>An error occurred</h1><pre>{stack_trace}</pre>"
         logger.error(
-            f"Path: {path} | Headers: {dict(request.headers)}"
+            f"Path: {path} | Headers: {_loggable_headers(request)}"
             f" | Query Parameters: {dict(request.query_params)}"
             f" | Exception: {e}"
         )
