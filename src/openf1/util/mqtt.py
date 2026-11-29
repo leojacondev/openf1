@@ -6,7 +6,8 @@ from loguru import logger
 
 _url = os.getenv("OPENF1_MQTT_URL")
 _port_str = os.getenv("OPENF1_MQTT_PORT")
-_port = int(_port_str)
+# The port is only needed when MQTT is enabled (OPENF1_MQTT_URL set)
+_port = int(_port_str) if _port_str else 1883
 _username = os.getenv("OPENF1_MQTT_USERNAME")
 _password = os.getenv("OPENF1_MQTT_PASSWORD")
 _disable_tls = os.getenv("OPENF1_MQTT_NO_TLS")
