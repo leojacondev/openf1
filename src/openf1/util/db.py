@@ -17,6 +17,10 @@ _MONGO_DATABASE = os.getenv("OPENF1_DB_NAME", "openf1-livetiming")
 
 _SORT_KEYS = [
     "date_start",
+    # Most collections have "date" instead of "date_start": without it they came out in
+    # insertion order, which breaks when a document is updated later (a pit stop that gets
+    # its duration on exit is written again with a newer _id but keeps the entry date)
+    "date",
     "meeting_key",
     "session_key",
     "position_current",
@@ -55,6 +59,15 @@ def _get_mongo_db_async():
     return _get_mongo_client_async().get_database(_MONGO_DATABASE, codec_options=opts)
 
 
+def _format_value(value):
+    """Dates always as ISO 8601 with microseconds. isoformat() drops them when they are
+    zero, so the same field mixed two formats ("...T16:04:52+00:00" and
+    "...T16:04:52.123000+00:00")."""
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="microseconds")
+    return value
+
+
 async def get_documents(
     collection_name: str, filters: dict[str, list[dict]]
 ) -> list[dict]:
@@ -79,7 +92,9 @@ async def get_documents(
 
     cleaned_results = []
     for doc in results:
-        cleaned_doc = {k: v for k, v in doc.items() if not k.startswith("_")}
+        cleaned_doc = {
+            k: _format_value(v) for k, v in doc.items() if not k.startswith("_")
+        }
         cleaned_results.append(cleaned_doc)
 
     return cleaned_results
