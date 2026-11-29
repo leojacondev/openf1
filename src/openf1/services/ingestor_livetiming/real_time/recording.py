@@ -7,14 +7,22 @@ from loguru import logger
 
 async def record_to_file(filepath: str, topics: list[str], timeout: int):
     """Records raw F1 data to a file, using a modified version of the FastF1
-    live timing module (https://github.com/br-g/fastf1-livetiming)
+    live timing module (https://github.com/br-g/fastf1-livetiming), through
+    `livetiming.py`, which fixes how its SignalR Core client handles the
+    subscription snapshot
     """
     F1_TOKEN = os.getenv("F1_TOKEN")
 
     while True:
         try:
             command = (
-                ["python", "-m", "fastf1_livetiming", "save", filepath]
+                [
+                    "python",
+                    "-m",
+                    "openf1.services.ingestor_livetiming.real_time.livetiming",
+                    "save",
+                    filepath,
+                ]
                 + sorted(list(topics))
                 + (["--auth"] if F1_TOKEN is not None else [])
                 + ["--timeout", str(timeout)]
