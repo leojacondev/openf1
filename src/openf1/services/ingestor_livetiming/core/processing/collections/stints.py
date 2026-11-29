@@ -97,6 +97,14 @@ class StintsCollection(Collection):
 
                 stints_data = data.get("Stints")
                 if stints_data:
+                    # A keyframe (a list with every stint) arriving with no stint known means
+                    # ingestion started mid-session. The stints used to be created one after the
+                    # other as laps 1-1, 2-2..., and the last one got every lap so far. Their lap
+                    # ranges come from the keyframe counts instead: laps = TotalLaps - StartLaps.
+                    rebuild = (
+                        isinstance(stints_data, list)
+                        and len(self.stints[driver_number]) == 0
+                    )
                     if isinstance(stints_data, list):
                         # A keyframe lists every stint so far, in order
                         stints_number = list(range(len(stints_data)))
@@ -147,6 +155,33 @@ class StintsCollection(Collection):
                                     property="tyre_age_at_start",
                                     value=stint_data["TotalLaps"],
                                 )
+                    if rebuild:
+                        lap_end = 0
+                        for stint_number, stint_data in zip(stints_number, stints_data):
+                            stint = self.stints[driver_number].get(
+                                int(stint_number) + 1
+                            )
+                            if stint is None or not isinstance(stint_data, dict):
+                                break
+                            try:
+                                laps = int(stint_data["TotalLaps"]) - int(
+                                    stint_data.get("StartLaps") or 0
+                                )
+                            except Exception:
+                                break
+                            if laps < 0:
+                                break
+                            for prop, value in (
+                                ("lap_start", lap_end + 1),
+                                ("lap_end", max(lap_end + laps, lap_end + 1)),
+                            ):
+                                self._update_stint(
+                                    driver_number=driver_number,
+                                    stint_number=stint.stint_number,
+                                    property=prop,
+                                    value=value,
+                                )
+                            lap_end += laps
 
         elif message.topic == "TimingData":
             if "Lines" not in message.content:
