@@ -1,6 +1,11 @@
 """Ingests the archived sessions of a season that have ended, while the live ingestor keeps running.
 
-Usage: python tools/backfill.py 2026
+Usage: python tools/backfill.py 2026 [session_key ...]
+
+With session keys, only those sessions are ingested. BACKFILL_DELAY_HOURS (default 3) is how long
+after a session ends its archive is considered complete; F1 can leave ArchiveStatus at
+"Generating" well after the content is complete, so check LapCount/RaceControlMessages before
+lowering it.
 
 Differences from `historical.main ingest-season`:
 - Document ids stay apart from the live ingestor's. Both generate _id from the clock in
@@ -16,6 +21,7 @@ Differences from `historical.main ingest-season`:
 The schedule must be in the database first (f1_scraping.schedule ingest-meetings/ingest-sessions).
 """
 
+import os
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -28,7 +34,7 @@ from openf1.util.db import _get_mongo_db_sync
 
 ID_FLOOR, ID_CEIL = 10**12, 15 * 10**11
 # F1 publishes the archive of a session some time after it ends
-ARCHIVE_DELAY = timedelta(hours=3)
+ARCHIVE_DELAY = timedelta(hours=float(os.environ.get("BACKFILL_DELAY_HOURS", "3")))
 
 db = _get_mongo_db_sync()
 _next_id = ID_FLOOR
@@ -52,14 +58,12 @@ def _backfill_id() -> int:
 objects._generate_mongo_id_sync = _backfill_id
 
 
-def main(year: int):
+def main(year: int, session_keys: list[int]):
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - ARCHIVE_DELAY
-    sessions = list(
-        db["sessions"].find(
-            {"year": year, "is_cancelled": False, "date_end": {"$lt": cutoff}},
-            sort=[("date_start", 1)],
-        )
-    )
+    query = {"year": year, "is_cancelled": False, "date_end": {"$lt": cutoff}}
+    if session_keys:
+        query["session_key"] = {"$in": session_keys}
+    sessions = list(db["sessions"].find(query, sort=[("date_start", 1)]))
     logger.info(f"{len(sessions)} ended sessions in {year}; ids from {_next_id}")
     ok, failed = 0, []
     for s in sessions:
@@ -94,4 +98,4 @@ def main(year: int):
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    main(int(sys.argv[1]), [int(key) for key in sys.argv[2:]])
