@@ -1,6 +1,6 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Iterator
 
 import pytz
@@ -48,6 +48,9 @@ class PitCollection(Collection):
     is_session_a_race: bool = False
     _in_pit: dict = field(default_factory=dict)  # driver -> last InPit value seen
     _laps_done: dict = field(default_factory=dict)  # driver -> NumberOfLaps
+    # Outside races: driver -> (date, lap_number) of the last pit entry seen, used when the
+    # duration arrives on exit, so that date and lap_number are the entry's, as in races
+    _entries: dict = field(default_factory=dict)
 
     def _merge(self, pit: "Pit", overwrite: bool = False) -> "Pit | None":
         """Merges into the stop published at pit entry.
@@ -75,6 +78,21 @@ class PitCollection(Collection):
             changed = True
         return old if changed else None
 
+    def _entry_of(
+        self, driver_number: int, exit_date: datetime, lane_duration: float, lap: int
+    ) -> tuple[datetime, int]:
+        """Date and lap of the pit entry for a duration received on exit, outside races.
+
+        Uses the entry seen in TimingData when it matches the duration (it falls within a
+        minute of exit - duration); otherwise the date is estimated as exit - duration and
+        the lap is the one F1 sent.
+        """
+        entry = self._entries.pop(driver_number, None)
+        estimated = exit_date - timedelta(seconds=lane_duration)
+        if entry is not None and abs((entry[0] - estimated).total_seconds()) < 60:
+            return entry
+        return estimated, lap
+
     def _process_timing_data(self, message: Message) -> Iterator["Pit"]:
         lines = message.content.get("Lines")
         if not isinstance(lines, dict):
@@ -93,13 +111,13 @@ class PitCollection(Collection):
             in_pit = bool(data["InPit"])
             was = self._in_pit.get(driver_number)
             self._in_pit[driver_number] = in_pit
-            # Only in races (sprints included, SessionInfo type "Race"): in practice and
-            # qualifying most pit entries are returns to the garage, which F1 never closes with
-            # a duration. Only the transition out -> in. The first state seen (snapshot) is not
-            # a stop: cars that retired in the garage would show up as stopping.
+            # Only the transition out -> in. The first state seen (snapshot) is not a stop:
+            # cars that retired in the garage would show up as stopping. Stops are published at
+            # entry only in races (sprints included, SessionInfo type "Race"): in practice and
+            # qualifying most entries are returns to the garage, which F1 never closes with a
+            # duration, so there the entry is only remembered for when a duration arrives.
             if (
-                not self.is_session_a_race
-                or was is not False
+                was is not False
                 or not in_pit
                 or data.get("Retired")
                 or data.get("Stopped")
@@ -109,6 +127,9 @@ class PitCollection(Collection):
             if laps_done is None:
                 continue
             lap_number = laps_done + 1 if self.is_session_a_race else laps_done
+            if not self.is_session_a_race:
+                self._entries[driver_number] = (message.timepoint, lap_number)
+                continue
             merged = self._merge(
                 Pit(
                     meeting_key=self.meeting_key,
@@ -261,11 +282,17 @@ class PitCollection(Collection):
                 if lane_duration is None and not self.is_session_a_race:
                     continue
 
+                date = message.timepoint
+                if not self.is_session_a_race:
+                    date, lap_number = self._entry_of(
+                        driver_number, message.timepoint, lane_duration, lap_number
+                    )
+
                 pit = Pit(
                     meeting_key=self.meeting_key,
                     session_key=self.session_key,
                     driver_number=driver_number,
-                    date=message.timepoint,
+                    date=date,
                     pit_duration=lane_duration,
                     lane_duration=lane_duration,
                     stop_duration=None,
