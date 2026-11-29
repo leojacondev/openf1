@@ -1,0 +1,97 @@
+"""Ingests the archived sessions of a season that have ended, while the live ingestor keeps running.
+
+Usage: python tools/backfill.py 2026
+
+Differences from `historical.main ingest-season`:
+- Document ids stay apart from the live ingestor's. Both generate _id from the clock in
+  milliseconds, unique only within one process: running side by side they collide (E11000) and the
+  live ingestor loses data. A large backfill also pushes its counter hours ahead of the clock, so
+  collisions go on after it ends. Here ids come from a private range below ID_CEIL (2017 in
+  milliseconds), continuing after the previous run.
+- One session at a time; an error in one session doesn't stop the others.
+- Once a session is ingested from the archive, its documents from the live ingestor are deleted.
+  The archive is complete, while live data can have gaps (reconnections, a start mid-session), and
+  queries keep the document with the highest _id for each _key, which would be the live one.
+
+The schedule must be in the database first (f1_scraping.schedule ingest-meetings/ingest-sessions).
+"""
+
+import sys
+import traceback
+from datetime import datetime, timedelta, timezone
+
+from loguru import logger
+
+from openf1.services.ingestor_livetiming.core import objects
+from openf1.services.ingestor_livetiming.historical.main import ingest_session
+from openf1.util.db import _get_mongo_db_sync
+
+ID_FLOOR, ID_CEIL = 10**12, 15 * 10**11
+# F1 publishes the archive of a session some time after it ends
+ARCHIVE_DELAY = timedelta(hours=3)
+
+db = _get_mongo_db_sync()
+_next_id = ID_FLOOR
+for name in db.list_collection_names():
+    top = db[name].find_one(
+        {"_id": {"$gte": ID_FLOOR, "$lt": ID_CEIL}},
+        sort=[("_id", -1)],
+        projection={"_id": 1},
+    )
+    if top:
+        _next_id = max(_next_id, top["_id"] + 1)
+
+
+def _backfill_id() -> int:
+    global _next_id
+    _next_id += 1
+    assert _next_id < ID_CEIL
+    return _next_id - 1
+
+
+objects._generate_mongo_id_sync = _backfill_id
+
+
+def main(year: int):
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - ARCHIVE_DELAY
+    sessions = list(
+        db["sessions"].find(
+            {"year": year, "is_cancelled": False, "date_end": {"$lt": cutoff}},
+            sort=[("date_start", 1)],
+        )
+    )
+    logger.info(f"{len(sessions)} ended sessions in {year}; ids from {_next_id}")
+    ok, failed = 0, []
+    for s in sessions:
+        label = f"{s['session_key']} {s['location']} {s['session_name']}"
+        try:
+            logger.info(f"ingesting {label}")
+            ingest_session(
+                year=year,
+                meeting_key=s["meeting_key"],
+                session_key=s["session_key"],
+                verbose=False,
+            )
+            removed = 0
+            for name in db.list_collection_names():
+                if name not in ("meetings", "sessions"):
+                    removed += (
+                        db[name]
+                        .delete_many(
+                            {"session_key": s["session_key"], "_id": {"$gte": ID_CEIL}}
+                        )
+                        .deleted_count
+                    )
+            if removed:
+                logger.info(
+                    f"{label}: {removed} live documents replaced by the archive"
+                )
+            ok += 1
+        except Exception:
+            logger.error(f"failed {label}:\n{traceback.format_exc(limit=3)}")
+            failed.append(label)
+    logger.info(f"done: {ok} ok, {len(failed)} failed: {failed}")
+
+
+if __name__ == "__main__":
+    main(int(sys.argv[1]))
