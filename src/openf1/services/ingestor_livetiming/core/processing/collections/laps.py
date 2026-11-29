@@ -50,6 +50,9 @@ class LapsCollection(Collection):
     is_session_started: bool = False
     is_session_a_race: bool | None = None
     chequered_flag_date: datetime | None = None
+    # When the leader finishes (SessionData status "Finished"). The chequered flag message
+    # comes a few seconds later, so a lap opened in between used to show up as an extra lap
+    session_finished_date: datetime | None = None
     laps: defaultdict = field(default_factory=lambda: defaultdict(list))
     updated_laps: set = field(default_factory=set)  # laps updated since last message
 
@@ -142,12 +145,21 @@ class LapsCollection(Collection):
             if property.startswith("duration_sector_"):
                 self._infer_missing_lap_duration(lap)
 
-            # During a race, discard laps that start after the checkered flag
+            # During a race, discard laps that start after the leader finished or the
+            # checkered flag, whichever comes first
+            end = min(
+                (
+                    d
+                    for d in (self.session_finished_date, self.chequered_flag_date)
+                    if d
+                ),
+                default=None,
+            )
             if (
                 self.is_session_a_race
-                and self.chequered_flag_date is not None
+                and end is not None
                 and lap.date_start is not None
-                and self.chequered_flag_date < lap.date_start
+                and end < lap.date_start
             ):
                 return
 
@@ -202,6 +214,13 @@ class LapsCollection(Collection):
             for item in status_series:
                 date = to_datetime(item.get("Utc"))
                 status = item.get("SessionStatus")
+
+                if (
+                    date is not None
+                    and status == "Finished"
+                    and self.session_finished_date is None
+                ):
+                    self.session_finished_date = date
 
                 if date is not None and status == "Started":
                     for driver_number, laps in self.laps.items():
@@ -387,6 +406,16 @@ class LapsCollection(Collection):
                         property="is_pit_out_lap",
                         value=True,
                     )
+                    # A lap that begins at the pit exit (first run of a practice session)
+                    # may have no other start: it starts when the car leaves the pit lane
+                    if self.laps.get(driver_number) and (
+                        self.laps[driver_number][-1].date_start is None
+                    ):
+                        self._update_lap(
+                            driver_number=driver_number,
+                            property="date_start",
+                            value=message.timepoint,
+                        )
 
                 yield from deepcopy(self.updated_laps)
                 self.updated_laps = set()
