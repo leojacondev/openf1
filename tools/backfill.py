@@ -17,6 +17,8 @@ Differences from `historical.main ingest-season`:
 - Once a session is ingested from the archive, its documents from the live ingestor are deleted.
   The archive is complete, while live data can have gaps (reconnections, a start mid-session), and
   queries keep the document with the highest _id for each _key, which would be the live one.
+- Ingesting a session again replaces its previous archive copy instead of adding another one: the
+  new copy has the highest ids, so after it succeeds everything older in the private range goes.
 
 The schedule must be in the database first (f1_scraping.schedule ingest-meetings/ingest-sessions).
 """
@@ -70,25 +72,32 @@ def main(year: int, session_keys: list[int]):
         label = f"{s['session_key']} {s['location']} {s['session_name']}"
         try:
             logger.info(f"ingesting {label}")
+            first_id = _next_id
             ingest_session(
                 year=year,
                 meeting_key=s["meeting_key"],
                 session_key=s["session_key"],
                 verbose=False,
             )
-            removed = 0
+            live = previous = 0
             for name in db.list_collection_names():
-                if name not in ("meetings", "sessions"):
-                    removed += (
-                        db[name]
-                        .delete_many(
-                            {"session_key": s["session_key"], "_id": {"$gte": ID_CEIL}}
-                        )
-                        .deleted_count
-                    )
-            if removed:
+                if name in ("meetings", "sessions"):
+                    continue
+                coll = db[name]
+                live += coll.delete_many(
+                    {"session_key": s["session_key"], "_id": {"$gte": ID_CEIL}}
+                ).deleted_count
+                previous += coll.delete_many(
+                    {
+                        "session_key": s["session_key"],
+                        "_id": {"$gte": ID_FLOOR, "$lt": first_id},
+                    }
+                ).deleted_count
+            if live:
+                logger.info(f"{label}: {live} live documents replaced by the archive")
+            if previous:
                 logger.info(
-                    f"{label}: {removed} live documents replaced by the archive"
+                    f"{label}: {previous} documents of an older archive copy removed"
                 )
             ok += 1
         except Exception:
