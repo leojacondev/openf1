@@ -79,7 +79,11 @@ async def get_documents(
     pipeline = [
         # Apply user filters
         {"$match": _generate_query_predicate(filters)},
-        {"$sort": {"_id": -1}},
+        # Newest version of each document first. Sorting by _id alone let the planner walk the
+        # whole _id index backwards for the most recently ingested session (its documents sit at
+        # the top, so the trial run looked cheap) and time out; (_key, _id) matches the
+        # (session_key, _key, _id) index instead.
+        {"$sort": {"_key": 1, "_id": -1}},
         # Group all versions of the same document and keep only the first one
         {"$group": {"_id": "$_key", "document": {"$first": "$$ROOT"}}},
         {"$replaceRoot": {"newRoot": "$document"}},
